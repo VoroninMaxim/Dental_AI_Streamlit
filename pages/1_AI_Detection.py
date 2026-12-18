@@ -38,8 +38,8 @@ def parse_class_names(session: ort.InferenceSession) -> dict[int, str]:
         except Exception:
             pass
     if not parsed:
-        parsed = {0: "caries"}
-    return {k: ("caries" if v.lower() == "item" else v) for k, v in parsed.items()}
+        parsed = {0: "cls_0", 1: "cls_1"}
+    return parsed
 
 
 def letterbox(image: Image.Image, target_w: int, target_h: int):
@@ -80,6 +80,10 @@ def nms(boxes: np.ndarray, scores: np.ndarray, iou_thr: float) -> list[int]:
 
 
 def run_onnx(image: Image.Image, session: ort.InferenceSession, conf_thr: float, iou_thr: float):
+    """
+    RT-DETR ONNX: выход (1, 300, 6) = [cx, cy, w, h, score, class_id].
+    Координаты нормализованы к [0, 1] относительно letterbox-изображения (target_w × target_h).
+    """
     inp = session.get_inputs()[0]
     shape = inp.shape
     target_h = int(shape[2]) if isinstance(shape[2], int) else 640
@@ -90,68 +94,80 @@ def run_onnx(image: Image.Image, session: ort.InferenceSession, conf_thr: float,
     tensor = np.transpose(arr, (2, 0, 1))[None, ...]
 
     raw = session.run(None, {inp.name: tensor})[0]
-    preds = np.squeeze(raw, axis=0)
-    if preds.ndim == 2 and preds.shape[0] < preds.shape[1]:
-        preds = preds.T
+    preds = np.squeeze(raw, axis=0)  # (300, 6)
 
-    boxes_xywh = preds[:, :4]
-    cls_scores = preds[:, 4:]
-    if cls_scores.size and (cls_scores.min() < 0.0 or cls_scores.max() > 1.0):
-        cls_scores = 1.0 / (1.0 + np.exp(-cls_scores))
+    if preds.ndim != 2 or preds.shape[1] != 6:
+        raise ValueError(f"Неожиданная форма выхода ONNX: {preds.shape}, ожидалось (N, 6)")
 
-    cls_ids = np.argmax(cls_scores, axis=1)
-    confs = cls_scores[np.arange(cls_scores.shape[0]), cls_ids]
-    max_raw_conf = float(confs.max()) if confs.size else 0.0
+    boxes = preds[:, :4].astype(np.float32)   # cx, cy, w, h (нормализованы 0..1)
+    scores = preds[:, 4].astype(np.float32)   # confidence
+    cls_ids = preds[:, 5].astype(np.int64)    # class_id
 
-    mask = confs >= conf_thr
+    max_raw_conf = float(scores.max()) if scores.size else 0.0
+
+    mask = scores >= conf_thr
     if not np.any(mask):
         return [], max_raw_conf
 
-    boxes_xywh = boxes_xywh[mask]
-    confs = confs[mask]
+    boxes = boxes[mask]
+    scores = scores[mask]
     cls_ids = cls_ids[mask]
 
-    cx, cy, bw, bh = boxes_xywh[:, 0], boxes_xywh[:, 1], boxes_xywh[:, 2], boxes_xywh[:, 3]
-    x1 = (cx - bw / 2.0 - pad_x) / scale
-    y1 = (cy - bh / 2.0 - pad_y) / scale
-    x2 = (cx + bw / 2.0 - pad_x) / scale
-    y2 = (cy + bh / 2.0 - pad_y) / scale
+    # нормализованные cx, cy, w, h -> пиксели letterbox
+    cx = boxes[:, 0] * target_w
+    cy = boxes[:, 1] * target_h
+    bw = boxes[:, 2] * target_w
+    bh = boxes[:, 3] * target_h
+
+    # cx, cy, w, h -> x1, y1, x2, y2 (в координатах letterbox)
+    x1_640 = cx - bw / 2.0
+    y1_640 = cy - bh / 2.0
+    x2_640 = cx + bw / 2.0
+    y2_640 = cy + bh / 2.0
+
+    # убрать padding и масштабировать к оригиналу
+    x1 = (x1_640 - pad_x) / scale
+    y1 = (y1_640 - pad_y) / scale
+    x2 = (x2_640 - pad_x) / scale
+    y2 = (y2_640 - pad_y) / scale
 
     orig_w, orig_h = image.size
-    xyxy = np.stack(
-        [
-            np.clip(x1, 0, orig_w),
-            np.clip(y1, 0, orig_h),
-            np.clip(x2, 0, orig_w),
-            np.clip(y2, 0, orig_h),
-        ],
-        axis=1,
-    )
+    xyxy = np.stack([
+        np.clip(x1, 0, orig_w),
+        np.clip(y1, 0, orig_h),
+        np.clip(x2, 0, orig_w),
+        np.clip(y2, 0, orig_h),
+    ], axis=1)
 
-    keep = nms(xyxy, confs, iou_thr)
+    # гарантировать x2 >= x1 и y2 >= y1
+    x1_s = np.minimum(xyxy[:, 0], xyxy[:, 2])
+    x2_s = np.maximum(xyxy[:, 0], xyxy[:, 2])
+    y1_s = np.minimum(xyxy[:, 1], xyxy[:, 3])
+    y2_s = np.maximum(xyxy[:, 1], xyxy[:, 3])
+    xyxy = np.stack([x1_s, y1_s, x2_s, y2_s], axis=1)
+
+    keep = nms(xyxy, scores, iou_thr)
     names = parse_class_names(session)
     detections = []
     for i in keep:
         cid = int(cls_ids[i])
-        detections.append(
-            {
-                "label": names.get(cid, "caries"),
-                "conf": float(confs[i]),
-                "box": [float(v) for v in xyxy[i]],
-            }
-        )
+        detections.append({
+            "label": names.get(cid, f"cls_{cid}"),
+            "conf": float(scores[i]),
+            "box": [float(v) for v in xyxy[i]],
+        })
     return detections, max_raw_conf
 
 
 st.markdown('<div class="eyebrow">🔎 STEP 03 · RUNNING INFERENCE</div>', unsafe_allow_html=True)
 st.title("AI Detection")
 st.markdown(
-    '<p class="page-lead">Загрузи цветной внутриротовой снимок зубов крупным планом и проверь области, найденные моделью YOLOv8s-p2 (ONNX).</p>',
+    '<p class="page-lead">Загрузи цветной внутриротовой снимок зубов крупным планом и проверь области, найденные моделью RT-DETR (ONNX).</p>',
     unsafe_allow_html=True,
 )
 
 c1, c2 = st.columns(2)
-conf_thr = c1.slider("Порог confidence", min_value=0.005, max_value=0.90, value=0.015, step=0.005, format="%.3f")
+conf_thr = c1.slider("Порог confidence", min_value=0.05, max_value=0.90, value=0.25, step=0.05, format="%.2f")
 iou_thr = c2.slider("Порог IoU (NMS)", min_value=0.10, max_value=0.80, value=0.45, step=0.05)
 
 uploaded = st.file_uploader("Загрузи цветное фото зубов (PNG, JPG, JPEG, BMP)", type=["png", "jpg", "jpeg", "bmp"])
@@ -171,15 +187,23 @@ if uploaded is not None:
             try:
                 session = load_session(str(model_path))
                 detections, max_raw_conf = run_onnx(image, session, conf_thr, iou_thr)
+
                 annotated = image.copy()
                 draw = ImageDraw.Draw(annotated)
                 for det in detections:
                     x1, y1, x2, y2 = det["box"]
+                    x1, x2 = min(x1, x2), max(x1, x2)
+                    y1, y2 = min(y1, y2), max(y1, y2)
                     draw.rectangle([x1, y1, x2, y2], outline=(239, 68, 68), width=4)
-                    draw.text((x1 + 4, max(0.0, y1 - 16)), f"{det['label']} {det['conf']:.3f}", fill=(239, 68, 68))
+                    text = f"{det['label']} {det['conf']:.2f}"
+                    tx, ty = x1 + 4, max(0.0, y1 - 16)
+                    bbox = draw.textbbox((tx, ty), text)
+                    draw.rectangle([bbox[0] - 2, bbox[1] - 2, bbox[2] + 2, bbox[3] + 2], fill=(239, 68, 68))
+                    draw.text((tx, ty), text, fill=(255, 255, 255))
 
                 st.image(annotated, use_container_width=True)
                 st.caption(f"Максимальный raw confidence по снимку: {max_raw_conf:.4f}")
+
                 if detections:
                     st.success(f"Инференс завершён ({model_path.name}). Найдено областей: {len(detections)}")
                     rows = [
